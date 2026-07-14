@@ -105,18 +105,45 @@ def construir_evolucao_brasil(ind_uf: pd.DataFrame, meta_brasil: pd.DataFrame) -
 
 
 def construir_ml_features(ind_mun: pd.DataFrame, alunos: pd.DataFrame) -> pd.DataFrame:
-    """Features por município/ano para modelos preditivos de alfabetização."""
+    """Features por município/ano para prever o atingimento da meta do ano.
+
+    Desenho SEM vazamento de dados (data leakage):
+    - o alvo (`target_atingiu_meta`) refere-se ao ano da linha;
+    - TODAS as features usam apenas informação disponível ANTES
+      desse ano (valores defasados) ou conhecida com antecedência
+      (a meta pactuada do ano);
+    - o ICA, o gap e o atingimento do próprio ano NÃO entram como
+      features - deriva-se o alvo deles, portanto seriam vazamento.
+
+    Cenário de uso: no início do ano letivo t, prever se o município
+    atingirá a meta de t usando o histórico até t-1.
+    """
     rede = (
         alunos.assign(municipal=alunos["rede"].eq("municipal"))
         .groupby(["ano", "id_municipio"])["municipal"].mean()
         .rename("pct_rede_municipal").round(3).reset_index()
     )
-    feats = ind_mun.merge(rede, on=["ano", "id_municipio"], how="left")
-    feats = feats.sort_values(["id_municipio", "ano"])
-    grp = feats.groupby("id_municipio")["indicador_alfabetizacao"]
-    feats["ica_ano_anterior"] = grp.shift(1)
-    feats["delta_ica"] = (feats["indicador_alfabetizacao"] - feats["ica_ano_anterior"]).round(1)
-    feats["target_atingira_meta"] = feats["atingiu_meta"].astype("boolean")
+    base = ind_mun.merge(rede, on=["ano", "id_municipio"], how="left")
+    base = base.sort_values(["id_municipio", "ano"])
+    grp = base.groupby("id_municipio")
+
+    feats = base[["ano", "id_municipio", "nome_municipio", "sigla_uf"]].copy()
+    # --- features (somente informação passada ou pactuada) ---
+    feats["ica_ano_anterior"] = grp["indicador_alfabetizacao"].shift(1)
+    feats["ica_dois_anos_atras"] = grp["indicador_alfabetizacao"].shift(2)
+    feats["delta_ica_anterior"] = (
+        feats["ica_ano_anterior"] - feats["ica_dois_anos_atras"]
+    ).round(1)
+    feats["pct_rede_municipal_anterior"] = grp["pct_rede_municipal"].shift(1)
+    feats["meta_do_ano"] = base["meta"]  # pactuada com antecedência
+    feats["distancia_meta_partida"] = (
+        feats["meta_do_ano"] - feats["ica_ano_anterior"]
+    ).round(1)
+    # --- alvo ---
+    feats["target_atingiu_meta"] = base["atingiu_meta"].astype("boolean")
+
+    # sem histórico anterior não há como prever -> fora do dataset de treino
+    feats = feats.dropna(subset=["ica_ano_anterior", "meta_do_ano"])
     return feats.reset_index(drop=True)
 
 

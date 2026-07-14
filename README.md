@@ -71,16 +71,16 @@ flowchart LR
 ### 2.2 Fluxo de dados
 
 1. **Batch (diário, 06:00 UTC):** EventBridge/Glue Trigger dispara o job de ingestão, que baixa as seis entidades (UF, Município, Meta Brasil, Meta UF, Meta Município, Alunos) e as grava **brutas** na Bronze, particionadas por `ingestion_date`;
-2. **Streaming (contínuo):** sistemas estaduais/municipais publicam eventos (`nova_medicao`, `atualizacao_indicador`, `atualizacao_meta`) no Kinesis; a Lambda consome em micro-batches (200 eventos ou 60 s) e grava na Bronze em `bronze/eventos/<tipo>/event_date=...`;
+2. **Streaming (contínuo):** sistemas estaduais/municipais publicam eventos no Kinesis; a Lambda consome em micro-batches (200 eventos ou 60 s) e grava na Bronze em `bronze/eventos/<tipo>/event_date=...`. Semântica de cada tipo: `nova_medicao` → upsert no fato de alunos; `atualizacao_meta` → upsert em metas por `ano+município` (vale a mais recente); `atualizacao_indicador` → mantido na Bronze apenas para auditoria — o indicador é **sempre recalculado** a partir dos microdados (fonte da verdade);
 3. **Bronze → Silver:** deduplicação, tratamento de nulos, padronização de nomes/tipos, faixas válidas, normalização de chaves e **integração das bases** (dimensões territoriais + metas + fato de alunos + eventos de streaming). As **regras de qualidade rodam antes da gravação**: erro crítico bloqueia a promoção (fail-fast);
 4. **Silver → Gold:** agregações analíticas — indicador por município e por UF, comparação metas × resultados, evolução temporal e features para ML — gravadas em Parquet **particionado por ano**;
-5. **Consumo:** o Glue Crawler cataloga a Gold e o Athena a expõe via SQL para dashboards (QuickSight/Metabase), análises estatísticas e treinamento de modelos.
+5. **Consumo:** ao término do job Silver → Gold, um trigger condicional executa o Glue Crawler, que cataloga a Gold automaticamente; o Athena a expõe via SQL para dashboards (QuickSight/Metabase), análises estatísticas e treinamento de modelos.
 
 ### 2.3 Camadas do Medalhão
 
 | Camada | Conteúdo | Regras |
 |--------|----------|--------|
-| **Bronze** | Dado bruto conforme extraído + metadados técnicos (`_ingested_at`, `_source`, `_ingestion_id`) | Nenhuma transformação; histórico completo preservado (append + versionamento S3) |
+| **Bronze** | Dado bruto conforme extraído + metadados técnicos (`_ingested_at`, `_source`, `_ingestion_id`) | Nenhuma transformação; modelo **snapshot**: cada carga grava a tabela completa, o processamento usa o snapshot mais recente (por `_ingested_at`) e os anteriores ficam armazenados para auditoria/reprocessamento |
 | **Silver** | Entidades limpas, tipadas e integradas | Deduplicação, nulos, faixas, chaves, consistência entre tabelas; qualidade fail-fast |
 | **Gold** | `gold_indicador_municipio`, `gold_indicador_uf`, `gold_evolucao_brasil`, `gold_ml_features` | Prontas para BI/estatística/ML; Parquet particionado por `ano` |
 
@@ -92,7 +92,7 @@ flowchart LR
 | Ingestão batch | **Glue Jobs + Triggers** | Serverless (paga por DPU-hora usada), job bookmarks processam só dados novos, orquestração condicional embutida |
 | Ingestão streaming | **Kinesis Data Streams (on-demand)** | Sem shards provisionados ociosos; escala automática; ideal para volume irregular de eventos educacionais |
 | Consumo do stream | **Lambda** | Micro-batching nativo (batch_size + janela), custo por invocação, zero servidores |
-| Transformações | **PySpark (Glue) / pandas (local)** | Mesma lógica nas duas versões; pandas basta para o volume atual, Spark escala para microdados nacionais completos |
+| Transformações | **PySpark (Glue) / pandas (local)** | A versão local (pandas) é a **implementação de referência**, com o conjunto completo de regras; os jobs Glue replicam as regras de negócio principais em Spark para escala. Divergências conhecidas estão documentadas no código |
 | Catálogo/SQL | **Glue Data Catalog + Athena** | Serverless, paga por TB lido — perfeito p/ consulta esporádica de analistas |
 | Formato | **Parquet + particionamento hive** | Colunar + compressão ≈ 90% menos bytes lidos vs CSV; partições por ano eliminam full-scan |
 | IaC | **Terraform** | Infra reproduzível, revisável em PR, com tags de custo padronizadas |
@@ -133,7 +133,7 @@ Decisões que reduzem custo operacional:
 - **Parquet colunar + particionamento por ano** na Silver/Gold: consultas típicas leem ~10% dos bytes de um CSV equivalente;
 - **Athena com limite físico de 1 GB varrido/query** (workgroup): protege contra `SELECT *` acidental;
 - **Kinesis on-demand e Lambda**: custo proporcional ao uso; zero recursos ociosos;
-- **Glue com 2 workers, timeout 30 min e job bookmarks**: sem jobs zumbis, sem reprocessar dado antigo;
+- **Glue com 2 workers e timeout de 30 min**: sem jobs zumbis (job bookmarks habilitados como salvaguarda; o controle efetivo de reprocessamento vem do modelo snapshot da Bronze);
 - **Lifecycle S3**: Bronze → Standard-IA (30 d) → Glacier (90 d); resultados do Athena expiram em 7 dias;
 - **AWS Budgets** com alertas em 80% (previsto) e 100% (real) + **tags de alocação** (`Projeto`, `CentroCusto`) em todos os recursos.
 
@@ -153,7 +153,7 @@ Decisões que reduzem custo operacional:
 
 A camada Gold — em especial `gold_ml_features` — foi desenhada para servir diretamente a modelos:
 
-- **Predição de alfabetização por município:** features `ica_ano_anterior`, `delta_ica`, `pct_rede_municipal`, `proficiencia_media`, `gap_meta` + target `target_atingira_meta` permitem treinar classificadores (ex.: gradient boosting) que antecipam quais municípios **não atingirão a meta**, habilitando intervenção pedagógica antes da avaliação seguinte;
+- **Predição de alfabetização por município:** a tabela `gold_ml_features` foi desenhada **sem vazamento de dados**: o alvo (`target_atingiu_meta`) refere-se ao ano da linha, e todas as features usam apenas informação disponível antes dele — `ica_ano_anterior`, `delta_ica_anterior`, `pct_rede_municipal_anterior` — mais a `meta_do_ano` (pactuada com antecedência) e a `distancia_meta_partida`. O ICA, o gap e o atingimento do próprio ano ficam de fora das features por derivarem o alvo. Cenário: no início do ano letivo, classificadores (ex.: gradient boosting) sinalizam municípios em risco de não atingir a meta, habilitando intervenção pedagógica antes da avaliação;
 - **Análise de desigualdade educacional:** clusterização (k-means/HDBSCAN) sobre indicador, evolução e contexto territorial revela **clusters de vulnerabilidade educacional** — grupos de municípios que estagnaram apesar do avanço nacional;
 - **Políticas públicas baseadas em evidências:** com o enriquecimento opcional (Censo Escolar, IBGE/PNAD, Atlas do Desenvolvimento Humano, CadÚnico, FUNDEB), modelos causais/econométricos podem estimar o efeito de infraestrutura escolar e financiamento sobre o ICA, priorizando investimento onde o retorno educacional por real aplicado é maior.
 
@@ -201,7 +201,7 @@ python -m pipelines.run_pipeline --source seed --eventos 150
 python -m pipelines.run_pipeline --source basedosdados
 ```
 
-> **Modo seed:** gera dados sintéticos reprodutíveis no **mesmo schema** das fontes oficiais, calibrados com os valores reais divulgados (ICA 56% em 2023, 59,2% em 2024, 66% em 2025; CE liderando com 85%+). Inclui problemas de qualidade propositais para demonstrar as validações. Etapas individuais: `python -m src.ingestion.batch_ingest`, `python -m src.ingestion.streaming_producer --eventos 100`, `python -m src.ingestion.streaming_consumer`, `python -m src.transform.bronze_to_silver`, `python -m src.transform.silver_to_gold`.
+> **Modo seed:** gera dados sintéticos reprodutíveis no **mesmo schema** das fontes oficiais, calibrados com os valores reais divulgados pelo INEP/MEC (ICA 56% em 2023, 59,2% em 2024, 66% em 2025; CE liderando com 85%+). **Proveniência:** o dataset da Base dos Dados cobre 2023–2024; o valor de 2025 vem da divulgação oficial do MEC (mar/2026) e, no seed, é representado sinteticamente — todos os registros do modo seed são sintéticos, independentemente do ano. Inclui problemas de qualidade propositais para demonstrar as validações. Etapas individuais: `python -m src.ingestion.batch_ingest`, `python -m src.ingestion.streaming_producer --eventos 100`, `python -m src.ingestion.streaming_consumer`, `python -m src.transform.bronze_to_silver`, `python -m src.transform.silver_to_gold`.
 
 ### Na AWS
 

@@ -1,4 +1,6 @@
-pandas>=2.0
-pyarrow>=14.0
-numpy>=1.24
-requests>=2.31
+# Versões com mínimos corretos para reprodutibilidade
+# (include_groups no groupby.apply exige pandas >= 2.2)
+pandas>=2.2,<3
+pyarrow>=14.0,<26
+numpy>=1.24,<3
+requests>=2.31,<3

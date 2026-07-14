@@ -14,7 +14,15 @@ from pyspark.sql import functions as F
 args = getResolvedOptions(sys.argv, ["BUCKET"])
 BUCKET = args["BUCKET"]
 
-TABELAS = ["uf", "municipio", "meta_brasil", "meta_uf", "meta_municipio", "alunos"]
+# nome interno -> nome oficial na Base dos Dados
+TABELAS = {
+    "uf": "uf",
+    "municipio": "municipio",
+    "meta_brasil": "meta_alfabetizacao_brasil",
+    "meta_uf": "meta_alfabetizacao_uf",
+    "meta_municipio": "meta_alfabetizacao_municipio",
+    "alunos": "alunos",
+}
 URL = (
     "https://storage.googleapis.com/basedosdados-public/"
     "one-click-download/br_inep_avaliacao_alfabetizacao/{t}/{t}.csv.gz"
@@ -25,8 +33,8 @@ hoje = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 import pandas as pd  # noqa: E402  (leitura HTTP simples; volumes pequenos)
 
-for tabela in TABELAS:
-    pdf = pd.read_csv(URL.format(t=tabela), compression="gzip")
+for tabela, nome_oficial in TABELAS.items():
+    pdf = pd.read_csv(URL.format(t=nome_oficial), compression="gzip")
     df = spark.createDataFrame(pdf)
     df = df.withColumn("_ingested_at", F.current_timestamp()) \
            .withColumn("_source", F.lit("basedosdados"))

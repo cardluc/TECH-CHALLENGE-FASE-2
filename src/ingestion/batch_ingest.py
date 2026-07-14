@@ -29,10 +29,15 @@ logger = get_logger("ingestao.batch")
 
 
 def _extrair_basedosdados(tabela: str) -> pd.DataFrame:
-    """Extrai uma tabela via download direto da Base dos Dados (CSV gzip)."""
+    """Extrai uma tabela via download direto da Base dos Dados (CSV gzip).
+
+    O nome interno é traduzido para o nome oficial do dataset
+    (ex.: meta_brasil -> meta_alfabetizacao_brasil) via TABELAS_FONTE.
+    """
     import requests  # importado aqui para o modo seed funcionar offline
 
-    url = config.BASEDOSDADOS_ONE_CLICK.format(tabela=tabela)
+    nome_oficial = config.TABELAS_FONTE[tabela]
+    url = config.BASEDOSDADOS_ONE_CLICK.format(tabela=nome_oficial)
     logger.info("Baixando %s", url)
     resp = requests.get(url, timeout=120)
     resp.raise_for_status()
@@ -65,11 +70,17 @@ def gravar_bronze(df: pd.DataFrame, tabela: str, source: str) -> str:
 
 
 def run(source: str = "seed") -> dict:
-    """Executa a ingestão batch de todas as entidades."""
+    """Executa a ingestão batch de todas as entidades.
+
+    Fail-fast: todas as seis entidades são críticas para a Silver;
+    qualquer falha encerra a etapa com erro (após tentar as demais,
+    para que o log/monitoramento registre o quadro completo).
+    """
     config.ensure_dirs()
     metrics = PipelineMetrics(etapa="ingestao_batch")
     dados = seed_data.gerar_todas() if source == "seed" else None
 
+    falhas: list[str] = []
     for tabela in config.TABELAS_BATCH:
         try:
             df = dados[tabela] if dados is not None else extrair(tabela, source)
@@ -78,7 +89,15 @@ def run(source: str = "seed") -> dict:
         except Exception as exc:  # noqa: BLE001
             logger.error("Falha na ingestão de %s: %s", tabela, exc)
             metrics.registrar(tabela, linhas=0, status="erro", erro=str(exc))
-    return metrics.finalizar()
+            falhas.append(tabela)
+
+    resumo = metrics.finalizar()
+    if falhas:
+        raise RuntimeError(
+            f"Ingestão batch falhou para tabela(s) crítica(s): {falhas}. "
+            "Pipeline interrompido (fail-fast)."
+        )
+    return resumo
 
 
 if __name__ == "__main__":

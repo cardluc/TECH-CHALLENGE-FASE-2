@@ -50,7 +50,14 @@ alunos = (
     .join(municipio.select("id_municipio"), "id_municipio", "left_semi")
 )
 
-try:  # eventos de streaming (novas medições) integrados ao fato
+# --- integração dos eventos de streaming (paridade com a versão local) ---
+# nova_medicao -> upsert no fato de alunos
+# atualizacao_meta -> upsert em meta_municipio (last-write-wins por event_time)
+# atualizacao_indicador -> não altera a Silver (indicador é sempre recalculado);
+#                          eventos permanecem na Bronze para auditoria
+from pyspark.sql.utils import AnalysisException  # noqa: E402
+
+try:
     medicoes = (
         spark.read.json(f"s3://{BUCKET}/bronze/eventos/nova_medicao/")
         .select("ano", "id_aluno", "id_municipio", "sigla_uf", "rede", "proficiencia_lp")
@@ -58,8 +65,24 @@ try:  # eventos de streaming (novas medições) integrados ao fato
     )
     alunos = alunos.unionByName(medicoes, allowMissingColumns=True) \
                    .dropDuplicates(["ano", "id_aluno"])
-except Exception:
-    pass  # sem eventos ainda
+except AnalysisException:
+    print("Sem eventos nova_medicao para integrar")
+
+try:
+    from pyspark.sql.window import Window
+    ev_meta = spark.read.json(f"s3://{BUCKET}/bronze/eventos/atualizacao_meta/")
+    w = Window.partitionBy("ano", "id_municipio").orderBy(F.col("event_time").desc())
+    ev_meta = (
+        ev_meta.withColumn("_rn", F.row_number().over(w))
+        .filter("_rn = 1").select("ano", "id_municipio", "meta")
+        .join(municipio.select("id_municipio"), "id_municipio", "left_semi")
+    )
+    meta_municipio = (
+        meta_municipio.join(ev_meta.select("ano", "id_municipio"), ["ano", "id_municipio"], "left_anti")
+        .unionByName(ev_meta)
+    )
+except AnalysisException:
+    print("Sem eventos atualizacao_meta para integrar")
 
 alunos = alunos.withColumn(
     "alfabetizado", F.col("proficiencia_lp") >= F.lit(CORTE_ALFABETIZACAO)

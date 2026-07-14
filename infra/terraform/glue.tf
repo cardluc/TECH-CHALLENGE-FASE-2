@@ -122,3 +122,19 @@ resource "aws_glue_crawler" "gold" {
     delete_behavior = "LOG"
   }
 }
+
+# Encadeia o crawler ao fim do pipeline: Gold catalogada automaticamente
+# após o sucesso do job silver_to_gold (sem passo manual).
+resource "aws_glue_trigger" "apos_gold_crawler" {
+  name = "${var.project}-apos-gold-crawler"
+  type = "CONDITIONAL"
+  predicate {
+    conditions {
+      job_name = aws_glue_job.jobs["silver_to_gold"].name
+      state    = "SUCCEEDED"
+    }
+  }
+  actions {
+    crawler_name = aws_glue_crawler.gold.name
+  }
+}

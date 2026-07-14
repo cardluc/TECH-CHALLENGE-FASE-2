@@ -24,7 +24,7 @@ from datetime import datetime, timezone
 import numpy as np
 
 from src import config
-from src.ingestion.seed_data import UFS
+from src.ingestion.seed_data import UFS, id_municipio_seed
 from src.utils.logging_utils import get_logger
 
 logger = get_logger("ingestao.streaming.producer")
@@ -38,7 +38,11 @@ TIPOS_EVENTO = [
 
 def _gerar_evento(rng: np.random.Generator) -> dict:
     id_uf, sigla, _, base = UFS[rng.integers(0, len(UFS))]
-    id_municipio = int(f"{id_uf}{rng.integers(1, config.MUNICIPIOS_POR_UF + 1):04d}{rng.integers(0, 10)}")
+    # id reconstruído pela MESMA regra determinística da dimensão
+    # (seed_data.id_municipio_seed) -> todo evento referencia um
+    # município que existe, como faria um sistema estadual real
+    indice = int(rng.integers(1, config.MUNICIPIOS_POR_UF + 1))
+    id_municipio = id_municipio_seed(id_uf, indice)
     tipo = TIPOS_EVENTO[rng.integers(0, len(TIPOS_EVENTO))]
 
     payload: dict = {
