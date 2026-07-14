@@ -60,13 +60,24 @@ def gerar_uf() -> pd.DataFrame:
     return pd.concat([df, df.iloc[[5]]], ignore_index=True)
 
 
+def id_municipio_seed(id_uf: int, indice: int) -> int:
+    """Código IBGE sintético DETERMINÍSTICO de 7 dígitos.
+
+    O último dígito é derivado (não sorteado) para que qualquer
+    componente — inclusive o produtor de streaming — reconstrua o
+    mesmo id sem consultar a dimensão. Corrige o bug em que ~90%
+    dos eventos referenciavam municípios inexistentes.
+    """
+    digito = (id_uf * 7 + indice * 3) % 10
+    return int(f"{id_uf}{indice:04d}{digito}")
+
+
 def gerar_municipio() -> pd.DataFrame:
     """Dimensão município com código IBGE de 7 dígitos (sintético)."""
-    rng = _rng()
     rows = []
     for id_uf, sigla, nome_uf, _ in UFS:
         for i in range(1, config.MUNICIPIOS_POR_UF + 1):
-            id_municipio = int(f"{id_uf}{i:04d}{rng.integers(0, 10)}")
+            id_municipio = id_municipio_seed(id_uf, i)
             rows.append((id_municipio, f"Município {sigla} {i:02d}", sigla))
     df = pd.DataFrame(rows, columns=["id_municipio", "nome_municipio", "sigla_uf"])
     # problemas propositais: nome nulo e sigla_uf inválida

@@ -54,7 +54,7 @@ INEP_RESULTADOS_METAS_XLSX = (
     "resultados_e_metas_municipios.xlsx"
 )
 
-# Entidades que o pipeline ingere em modo batch
+# Entidades que o pipeline ingere em modo batch (nomes internos)
 TABELAS_BATCH = [
     "uf",
     "municipio",
@@ -63,6 +63,17 @@ TABELAS_BATCH = [
     "meta_municipio",
     "alunos",
 ]
+
+# Mapeamento nome interno -> nome oficial da tabela na Base dos Dados.
+# As metas usam o prefixo "meta_alfabetizacao_" no dataset oficial.
+TABELAS_FONTE = {
+    "uf": "uf",
+    "municipio": "municipio",
+    "meta_brasil": "meta_alfabetizacao_brasil",
+    "meta_uf": "meta_alfabetizacao_uf",
+    "meta_municipio": "meta_alfabetizacao_municipio",
+    "alunos": "alunos",
+}
 
 # ---------------------------------------------------------------------------
 # Parâmetros de execução

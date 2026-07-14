@@ -30,12 +30,21 @@ COLS_TECNICAS = ["_ingested_at", "_source", "_ingestion_id"]
 
 
 def ler_bronze(tabela: str) -> pd.DataFrame:
-    """Lê a versão mais recente de uma entidade na Bronze."""
+    """Lê o SNAPSHOT mais recente de uma entidade na Bronze.
+
+    Modelo adotado: SNAPSHOT — cada ingestão batch grava a tabela
+    completa; o processamento usa a versão mais recente, resolvida
+    pela coluna técnica `_ingested_at` (não pelo nome do arquivo).
+    Os snapshots anteriores permanecem armazenados para auditoria
+    e reprocessamento (histórico preservado no armazenamento).
+    """
     arquivos = sorted((config.BRONZE_DIR / tabela).rglob("*.parquet"))
     if not arquivos:
         raise FileNotFoundError(f"Sem dados na Bronze para '{tabela}'")
-    df = pd.read_parquet(arquivos[-1])
-    return df.drop(columns=[c for c in COLS_TECNICAS if c in df.columns])
+    todos = pd.concat([pd.read_parquet(a) for a in arquivos], ignore_index=True)
+    # snapshot vigente = ingestão com o _ingested_at mais recente
+    df = todos[todos["_ingested_at"] == todos["_ingested_at"].max()]
+    return df.drop(columns=[c for c in COLS_TECNICAS if c in df.columns]).reset_index(drop=True)
 
 
 def ler_bronze_eventos(tipo: str) -> pd.DataFrame:
@@ -124,6 +133,33 @@ def integrar_streaming_alunos(alunos: pd.DataFrame, municipios: pd.DataFrame) ->
     return combinado
 
 
+def integrar_streaming_metas(meta_municipio: pd.DataFrame, municipios: pd.DataFrame) -> pd.DataFrame:
+    """Integra eventos 'atualizacao_meta' (streaming): upsert por ano+município.
+
+    Em caso de múltiplas atualizações para a mesma chave, vale a de
+    event_time mais recente (last-write-wins).
+
+    Política dos demais tipos de evento:
+    - 'nova_medicao'          -> integrada ao fato de alunos (função acima);
+    - 'atualizacao_indicador' -> NÃO altera a Silver: o indicador é sempre
+      recalculado a partir dos microdados de alunos (fonte da verdade).
+      Os eventos permanecem na Bronze para auditoria.
+    """
+    eventos = ler_bronze_eventos("atualizacao_meta")
+    if eventos.empty:
+        return meta_municipio
+    novas = (
+        eventos.sort_values("event_time")
+        [["ano", "id_municipio", "meta"]]
+        .drop_duplicates(subset=["ano", "id_municipio"], keep="last")
+    )
+    novas = novas[novas["id_municipio"].isin(set(municipios["id_municipio"]))]
+    combinado = pd.concat([meta_municipio, novas], ignore_index=True)
+    combinado = combinado.drop_duplicates(subset=["ano", "id_municipio"], keep="last")
+    logger.info("Streaming: %d atualizações de meta aplicadas (upsert)", len(novas))
+    return combinado.reset_index(drop=True)
+
+
 def gravar_silver(df, nome, particao_por=None):
     destino = config.SILVER_DIR / nome
     destino.mkdir(parents=True, exist_ok=True)
@@ -154,6 +190,8 @@ def run() -> dict:
     meta_municipio = meta_municipio[
         meta_municipio["id_municipio"].isin(set(municipio["id_municipio"]))
     ]
+    # integração dos eventos de meta (streaming) - upsert
+    meta_municipio = integrar_streaming_metas(meta_municipio, municipio)
 
     alunos = tratar_alunos(ler_bronze("alunos"), municipio)
     alunos = integrar_streaming_alunos(alunos, municipio)

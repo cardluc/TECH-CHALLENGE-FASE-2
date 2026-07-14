@@ -21,13 +21,19 @@ from src.utils.logging_utils import get_logger
 logger = get_logger("ingestao.streaming.consumer")
 
 
-def ler_fila() -> list[dict]:
+def _checkpoint_path():
+    return config.STREAM_QUEUE_DIR / "_checkpoint.txt"
+
+
+def ler_fila() -> tuple[list[dict], list[str]]:
     """Lê os eventos ainda não processados da fila local.
 
-    Usa um arquivo de checkpoint com os event_ids já consumidos -
-    o mesmo conceito do checkpoint de sequência do Kinesis.
+    Retorna (eventos, ids). O checkpoint NÃO é avançado aqui:
+    isso só acontece depois da persistência bem-sucedida na Bronze
+    (semântica at-least-once - nenhum evento é marcado como
+    processado antes de estar gravado em disco).
     """
-    checkpoint = config.STREAM_QUEUE_DIR / "_checkpoint.txt"
+    checkpoint = _checkpoint_path()
     processados = set(checkpoint.read_text().split()) if checkpoint.exists() else set()
 
     eventos, novos_ids = [], []
@@ -37,11 +43,18 @@ def ler_fila() -> list[dict]:
         registro = json.loads(arq.read_text())
         eventos.append(registro["data"])
         novos_ids.append(arq.stem)
+    return eventos, novos_ids
 
-    if novos_ids:  # avança o checkpoint
-        with checkpoint.open("a") as f:
-            f.write("\n".join(novos_ids) + "\n")
-    return eventos
+
+def avancar_checkpoint(ids: list[str]) -> None:
+    """Marca eventos como processados - chamado APÓS a persistência.
+
+    Premissa: um único consumidor por fila (mesmo modelo do Kinesis,
+    onde cada shard tem um consumidor por grupo).
+    """
+    if ids:
+        with _checkpoint_path().open("a") as f:
+            f.write("\n".join(ids) + "\n")
 
 
 def gravar_bronze_streaming(eventos: list[dict]) -> dict[str, int]:
@@ -71,8 +84,9 @@ def run() -> dict:
     config.ensure_dirs()
     metrics = PipelineMetrics(etapa="ingestao_streaming")
     try:
-        eventos = ler_fila()
+        eventos, ids = ler_fila()
         contagens = gravar_bronze_streaming(eventos)
+        avancar_checkpoint(ids)  # só depois da escrita concluída
         for tipo, n in contagens.items():
             metrics.registrar(f"eventos_{tipo}", linhas=n, status="ok")
         if not eventos:
