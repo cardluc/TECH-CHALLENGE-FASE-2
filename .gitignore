@@ -1,0 +1,11 @@
+# data lake local (gerado em runtime)
+data/
+
+# python
+__pycache__/
+*.pyc
+.venv/
+
+# terraform
+infra/terraform/.terraform/
+*.tfstate*
